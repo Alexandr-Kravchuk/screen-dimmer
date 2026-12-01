@@ -10,6 +10,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const updater = require('./updater');
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -27,6 +28,9 @@ if (!gotLock) {
   const GRIP = 24;
   const MIN_W = 480;
   const MIN_H = 80;
+  const BAR_MIN_W = 440; // narrowest bar that still fits all its controls
+  const TRACK_MS = 33; // follow the attached window ~30 times a second
+  const TRACK_IDLE_MS = 250; // ...and slower while it is hidden or in the background
 
   const STATE_FILE = path.join(app.getPath('userData'), 'dimmer-state.json');
 
@@ -35,6 +39,11 @@ if (!gotLock) {
   let saveTimer = null;
   let layoutLock = false;
   let master = null; // dim rectangle {x, y, w, h}
+  let wm = null; // ./windows.js, loaded once the app is ready
+  // window the overlay is attached to: {id, pid, owner, title, bounds, front, visible}
+  let target = null;
+  let trackTimer = null;
+  let userHidden = false; // hidden by the user (vs auto-hidden while attached)
 
   const defaultState = () => ({ opacity: 0.6, passthrough: false, full: false });
 
@@ -44,6 +53,8 @@ if (!gotLock) {
       const s = { ...defaultState(), ...raw };
       // pass-through makes the bar unclickable; never start in that mode
       s.passthrough = false;
+      // window ids don't survive a restart: always start detached
+      delete s.attached;
       delete s.clickThrough;
       delete s.blur; // removed feature
       return s;
@@ -62,7 +73,7 @@ if (!gotLock) {
   function saveStateNow() {
     try {
       if (master) state.bounds = { x: master.x, y: master.y, width: master.w, height: master.h };
-      const { passthrough, ...persisted } = state;
+      const { passthrough, attached, ...persisted } = state;
       fs.writeFileSync(STATE_FILE, JSON.stringify(persisted, null, 2));
     } catch (err) {
       console.error('Failed to save state:', err);
@@ -109,6 +120,10 @@ if (!gotLock) {
     if (!dimWin || !barWin || !gripWin) return;
     layoutLock = true;
     try {
+      if (target) {
+        layoutAttached();
+        return;
+      }
       if (state.full) {
         // dim the whole display below the menu bar (macOS won't place a
         // window over it anyway), Dock included - the dim layer is
@@ -138,6 +153,118 @@ if (!gotLock) {
     } finally {
       layoutLock = false;
     }
+  }
+
+  // dim the attached window exactly; the bar goes just above it (or below,
+  // or inside at the top when the window fills the screen), so it doesn't
+  // cover the window's own title bar / tabs
+  function layoutAttached() {
+    const b = target.bounds;
+    const d = screen.getDisplayMatching(b);
+    const wa = d.workArea;
+    dimWin.setBounds(b);
+    const w = Math.min(Math.max(b.width, BAR_MIN_W), wa.width);
+    const x = Math.min(Math.max(b.x, wa.x), wa.x + wa.width - w);
+    let y;
+    if (b.y - BAR_H >= wa.y) y = b.y - BAR_H;
+    else if (b.y + b.height + BAR_H <= wa.y + wa.height) y = b.y + b.height;
+    else y = Math.max(b.y, wa.y);
+    barWin.setBounds({ x, y, width: w, height: BAR_H });
+    if (gripWin.isVisible()) gripWin.hide();
+  }
+
+  // ---------- attach to a window of another app ----------
+
+  const sameBounds = (a, b) =>
+    a && b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+  function targetLabel(t) {
+    return t.title ? `${t.owner} — ${t.title}` : t.owner || 'window';
+  }
+
+  function attach(win) {
+    if (!wm || !wm.available || !win) return false;
+    target = { ...win, visible: true, front: true };
+    state.full = false;
+    state.attached = targetLabel(win);
+    layout();
+    syncVisibility();
+    applyToAll();
+    refreshTray();
+    scheduleTrack(0);
+    return true;
+  }
+
+  // the frontmost window under the middle of the overlay's rectangle
+  function attachUnderOverlay() {
+    if (!wm || !wm.available || !master) return false;
+    let p;
+    if (state.full) {
+      const d = currentDisplay();
+      p = { x: d.workArea.x + d.workArea.width / 2, y: d.workArea.y + d.workArea.height / 2 };
+    } else {
+      p = { x: master.x + master.w / 2, y: master.y + master.h / 2 };
+    }
+    return attach(wm.windowAt({ x: Math.round(p.x), y: Math.round(p.y) }));
+  }
+
+  function detach() {
+    if (!target) return;
+    clearTimeout(trackTimer);
+    trackTimer = null;
+    target = null;
+    delete state.attached;
+    // displays may have changed while attached
+    if (master) {
+      master = sanitizeBounds({ x: master.x, y: master.y, width: master.w, height: master.h }) || defaultBounds();
+    }
+    layout();
+    syncVisibility();
+    applyToAll();
+    refreshTray();
+  }
+
+  function toggleAttach() {
+    if (target) {
+      detach();
+      return true;
+    }
+    return attachUnderOverlay();
+  }
+
+  function scheduleTrack(ms) {
+    clearTimeout(trackTimer);
+    trackTimer = setTimeout(track, ms);
+  }
+
+  function track() {
+    trackTimer = null;
+    if (!target) return;
+    let r;
+    try {
+      r = wm.track(target.id);
+    } catch (err) {
+      console.error('Window tracking failed:', err);
+      r = { gone: true };
+    }
+    if (r.gone) {
+      detach(); // the window was closed: back to the normal rectangle
+      return;
+    }
+    const wasShown = shouldShow();
+    target.visible = !!r.visible;
+    if (r.visible) {
+      if (r.front !== null && r.front !== undefined) target.front = r.front;
+      if (!sameBounds(r.bounds, target.bounds)) {
+        target.bounds = r.bounds;
+        if (shouldShow()) layout();
+      }
+    }
+    if (shouldShow() !== wasShown) {
+      if (shouldShow()) layout();
+      syncVisibility();
+    }
+    scheduleTrack(shouldShow() ? TRACK_MS : TRACK_IDLE_MS);
   }
 
   // ---------- windows ----------
@@ -201,13 +328,7 @@ if (!gotLock) {
       (w) => new Promise((res) => w.once('ready-to-show', res))
     );
     Promise.all(ready).then(() => {
-      dimWin.showInactive();
-      barWin.showInactive();
-      if (!state.full) gripWin.showInactive();
-      // keep stacking: dim at the bottom, bar & grip above it
-      barWin.moveTop();
-      gripWin.moveTop();
-      layout();
+      syncVisibility();
       applyPassthrough();
       applyToAll();
     });
@@ -246,7 +367,19 @@ if (!gotLock) {
 
   function updateState(patch) {
     const wasFull = state.full;
-    Object.assign(state, sanitizePatch(patch));
+    const p = sanitizePatch(patch);
+    // full screen and attach-to-window exclude each other
+    if (p.full && target) {
+      clearTimeout(trackTimer);
+      trackTimer = null;
+      target = null;
+      delete state.attached;
+      Object.assign(state, p);
+      layout();
+      syncVisibility();
+    } else {
+      Object.assign(state, p);
+    }
     if (state.full !== wasFull) layout();
     applyPassthrough();
     applyToAll();
@@ -254,31 +387,62 @@ if (!gotLock) {
     saveStateDebounced();
   }
 
+  // the windows are on screen unless the user hid them, or the attached
+  // window is minimized / on another Space / its app is in the background
+  function shouldShow() {
+    if (userHidden) return false;
+    if (target) return target.visible && target.front;
+    return true;
+  }
+
+  function syncVisibility() {
+    if (!dimWin || dimWin.isDestroyed()) return;
+    const show = shouldShow();
+    if (!show) {
+      for (const w of [dimWin, barWin, gripWin]) if (w.isVisible()) w.hide();
+      return;
+    }
+    layout();
+    if (!dimWin.isVisible()) dimWin.showInactive();
+    if (!barWin.isVisible()) barWin.showInactive();
+    const grip = !state.full && !target;
+    if (grip && !gripWin.isVisible()) gripWin.showInactive();
+    if (!grip && gripWin.isVisible()) gripWin.hide();
+    // keep stacking: dim at the bottom, bar & grip above it
+    // (moveTop also orders a hidden window in, so only for the visible ones)
+    barWin.moveTop();
+    if (grip) gripWin.moveTop();
+    // macOS re-places child windows relative to the parent when they are
+    // shown again, so lay them out once more now that they are visible
+    layout();
+  }
+
   function hideAll() {
-    for (const w of [dimWin, barWin, gripWin]) if (w && !w.isDestroyed()) w.hide();
+    userHidden = true;
+    syncVisibility();
     refreshTray();
   }
 
   function showAll() {
     if (!dimWin || dimWin.isDestroyed()) return;
-    dimWin.showInactive();
-    barWin.showInactive();
-    if (!state.full) gripWin.showInactive();
-    barWin.moveTop();
-    gripWin.moveTop();
-    layout();
+    userHidden = false;
+    syncVisibility();
     refreshTray();
   }
 
   function toggleVisibility() {
     if (!dimWin || dimWin.isDestroyed()) return;
-    if (dimWin.isVisible()) hideAll();
-    else showAll();
+    if (userHidden) showAll();
+    else hideAll();
   }
 
   // keep the overlay reachable after a monitor is unplugged / rearranged
   function ensureOnScreen() {
     if (!master) return;
+    if (target) {
+      layout(); // displays changed: re-place the bar, the dim follows the window
+      return;
+    }
     const ok = sanitizeBounds({ x: master.x, y: master.y, width: master.w, height: master.h });
     master = ok || defaultBounds();
     layout();
@@ -287,6 +451,7 @@ if (!gotLock) {
 
   function resetBounds() {
     if (!master) return;
+    if (target) detach();
     state.full = false;
     applyToAll();
     refreshTray();
@@ -337,6 +502,7 @@ if (!gotLock) {
         checked: !!state.full,
         click: (mi) => updateState({ full: mi.checked }),
       },
+      ...attachMenu(),
       { type: 'separator' },
       { label: 'Reset position & size', click: resetBounds },
       {
@@ -350,12 +516,50 @@ if (!gotLock) {
         click: () => updateState({ passthrough: !state.passthrough }),
       },
       { type: 'separator' },
+      { label: `Version ${app.getVersion()}`, enabled: false },
+      ...updater.menuItems(),
       { label: 'Quit', click: () => { saveStateNow(); app.quit(); } },
     ];
   }
 
+  function attachMenu() {
+    if (!wm || !wm.available) return [];
+    if (target) {
+      return [
+        { type: 'separator' },
+        { label: `Attached to ${targetLabel(target)}`, enabled: false },
+        { label: 'Detach from window', click: detach },
+      ];
+    }
+    let wins = [];
+    try {
+      wins = wm.list();
+    } catch (err) {
+      console.error('Window list failed:', err);
+    }
+    // same app, no titles (macOS without Screen Recording): tell them apart
+    const counts = {};
+    for (const w of wins) counts[w.owner] = (counts[w.owner] || 0) + 1;
+    const seen = {};
+    const items = wins.slice(0, 30).map((w) => {
+      seen[w.owner] = (seen[w.owner] || 0) + 1;
+      let label = targetLabel(w);
+      if (!w.title && counts[w.owner] > 1)
+        label += `  #${seen[w.owner]} (${w.bounds.width}×${w.bounds.height})`;
+      return { label, click: () => attach(w) };
+    });
+    return [
+      { type: 'separator' },
+      { label: 'Attach to window under overlay', click: attachUnderOverlay },
+      {
+        label: 'Attach to window',
+        submenu: items.length ? items : [{ label: 'No windows found', enabled: false }],
+      },
+    ];
+  }
+
   function isShown() {
-    return !!(dimWin && !dimWin.isDestroyed() && dimWin.isVisible());
+    return !userHidden;
   }
 
   function refreshTray() {
@@ -385,7 +589,7 @@ if (!gotLock) {
   // drag of the bar, driven by the renderer (no native app-region drag:
   // that moves only the bar and the rest catches up a frame later)
   ipcMain.on('move-to', (_e, x, y) => {
-    if (!master || state.full || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (!master || state.full || target || !Number.isFinite(x) || !Number.isFinite(y)) return;
     const next = { x: Math.round(x), y: Math.round(y), width: master.w, height: master.h };
     if (next.x === master.x && next.y === master.y) return;
     if (!sanitizeBounds(next)) return;
@@ -401,7 +605,7 @@ if (!gotLock) {
   ipcMain.on('drag-end', () => { if (master) layout(); });
 
   ipcMain.on('nudge', (_e, dx, dy) => {
-    if (!master || state.full) return;
+    if (!master || state.full || target) return;
     const next = { x: master.x + Math.round(dx), y: master.y + Math.round(dy), width: master.w, height: master.h };
     if (!sanitizeBounds(next)) return; // don't push it off every screen
     master.x = next.x;
@@ -411,7 +615,7 @@ if (!gotLock) {
   });
 
   ipcMain.on('resize-to', (_e, w, h) => {
-    if (!master || state.full) return;
+    if (!master || state.full || target) return;
     const wa = screen
       .getDisplayNearestPoint({ x: master.x + master.w / 2, y: master.y + master.h / 2 })
       .workArea;
@@ -428,6 +632,9 @@ if (!gotLock) {
     saveStateDebounced();
   });
 
+  ipcMain.handle('toggle-attach', () => toggleAttach());
+  ipcMain.handle('can-attach', () => !!(wm && wm.available));
+
   ipcMain.on('hide', () => { if (dimWin && !dimWin.isDestroyed()) hideAll(); });
   ipcMain.on('quit', () => { saveStateNow(); app.quit(); });
 
@@ -437,8 +644,10 @@ if (!gotLock) {
     // tray utility: no Dock icon on macOS
     if (process.platform === 'darwin' && app.dock) app.dock.hide();
 
+    wm = require('./windows');
     createWindows();
     createTray();
+    updater.init(refreshTray);
 
     globalShortcut.register('CommandOrControl+Shift+D', toggleVisibility);
     globalShortcut.register('CommandOrControl+Shift+F', () =>

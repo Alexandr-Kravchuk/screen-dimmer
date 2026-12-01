@@ -7,6 +7,7 @@ const hideBtn = document.getElementById('hide');
 const quitBtn = document.getElementById('quit');
 const bar = document.getElementById('bar');
 const fullBtn = document.getElementById('full');
+const attachBtn = document.getElementById('attach');
 
 let state = { opacity: 0.6, passthrough: false, full: false };
 
@@ -22,10 +23,16 @@ function apply(s) {
   fullBtn.title = state.full
     ? 'Restore previous size (⌘⇧F / Ctrl⇧F)'
     : 'Full screen (⌘⇧F / Ctrl⇧F)';
+  bar.classList.toggle('attached', !!state.attached);
+  attachBtn.classList.toggle('active', !!state.attached);
+  attachBtn.title = state.attached
+    ? `Attached to ${state.attached}. Click to detach`
+    : 'Attach to the window under the overlay: dim exactly that window, follow it, hide while it is in the background';
 }
 
 api.onApply(apply);
 api.getState().then(apply);
+api.canAttach().then((ok) => { attachBtn.hidden = !ok; });
 
 opacityInput.addEventListener('input', () => {
   api.update({ opacity: Number(opacityInput.value) / 100 });
@@ -33,6 +40,13 @@ opacityInput.addEventListener('input', () => {
 
 passthroughBtn.addEventListener('click', () => api.update({ passthrough: !state.passthrough }));
 fullBtn.addEventListener('click', () => api.update({ full: !state.full }));
+attachBtn.addEventListener('click', async () => {
+  if (await api.toggleAttach()) return;
+  // nothing under the overlay to attach to
+  attachBtn.classList.remove('nope');
+  void attachBtn.offsetWidth;
+  attachBtn.classList.add('nope');
+});
 hideBtn.addEventListener('click', () => api.hide());
 quitBtn.addEventListener('click', () => api.quit());
 
@@ -57,11 +71,11 @@ let pending = null;
 
 // double-click on the bar toggles full screen
 bar.addEventListener('dblclick', (e) => {
-  if (!e.target.closest('.no-drag')) api.update({ full: !state.full });
+  if (!e.target.closest('.no-drag') && !state.attached) api.update({ full: !state.full });
 });
 
 bar.addEventListener('pointerdown', async (e) => {
-  if (e.button !== 0 || state.full || e.target.closest('.no-drag')) return;
+  if (e.button !== 0 || state.full || state.attached || e.target.closest('.no-drag')) return;
   e.preventDefault();
   bar.setPointerCapture(e.pointerId);
   bar.classList.add('dragging');

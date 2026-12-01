@@ -85,10 +85,16 @@ xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_I
 xcrun stapler staple "$DMG"
 spctl -a -vv -t open --context context:primary-signature "$DMG"
 
+# auto-update feed: electron-updater on macOS downloads the ZIP listed in
+# latest-mac.yml (the DMG entry's hash is stale after stapling; it's unused)
+[[ -f dist/latest-mac.yml ]] || die "No dist/latest-mac.yml (is build.publish set?)."
+grep -q "$(basename "$(find dist -maxdepth 1 -name '*-mac-*.zip' | head -1)")" dist/latest-mac.yml \
+  || die "latest-mac.yml does not list the ZIP."
+
 shopt -s nullglob
-ASSETS=(dist/*.dmg dist/*-mac-*.zip)
+ASSETS=(dist/*.dmg dist/*-mac-*.zip dist/*-mac-*.zip.blockmap dist/latest-mac.yml)
 shopt -u nullglob
-[[ ${#ASSETS[@]} -eq 2 ]] || die "Expected a DMG and a ZIP, found: ${ASSETS[*]:-none}"
+[[ ${#ASSETS[@]} -eq 4 ]] || die "Expected DMG, ZIP, ZIP blockmap and latest-mac.yml, found: ${ASSETS[*]:-none}"
 log "Signed + notarized: ${ASSETS[*]}"
 
 # -- upload -------------------------------------------------------------------

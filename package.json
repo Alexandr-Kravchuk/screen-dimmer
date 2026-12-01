@@ -1,7 +1,7 @@
 {
   "name": "screen-dimmer",
   "productName": "Screen Dimmer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Always-on-top semi-transparent overlay that dims a part of the screen",
   "main": "main.js",
   "scripts": {
@@ -34,8 +34,12 @@
       "bar.js",
       "dim.js",
       "grip.js",
+      "windows.js",
+      "updater.js",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/koffi/build/koffi/{freebsd,linux,musl,openbsd}_*/**",
+      "!node_modules/koffi/{src,vendor,doc}/**"
     ],
     "directories": {
       "buildResources": "build",
@@ -62,7 +66,11 @@
       ],
       "extendInfo": {
         "LSUIElement": true
-      }
+      },
+      "files": [
+        "!node_modules/koffi/build/koffi/win32_*/**"
+      ],
+      "x64ArchFiles": "Contents/Resources/app.asar.unpacked/node_modules/koffi/build/koffi/darwin_*/koffi.node"
     },
     "win": {
       "target": [
@@ -73,6 +81,9 @@
             "arm64"
           ]
         }
+      ],
+      "files": [
+        "!node_modules/koffi/build/koffi/darwin_*/**"
       ]
     },
     "nsis": {
@@ -81,6 +92,17 @@
     },
     "dmg": {
       "sign": true
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Alexandr-Kravchuk",
+        "repo": "screen-dimmer"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "6.8.12",
+    "koffi": "2.16.4"
   }
 }

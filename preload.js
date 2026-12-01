@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('dimmer', {
   dragEnd: () => ipcRenderer.send('drag-end'),
   nudge: (dx, dy) => ipcRenderer.send('nudge', dx, dy),
   resizeTo: (w, h) => ipcRenderer.send('resize-to', w, h),
+  toggleAttach: () => ipcRenderer.invoke('toggle-attach'),
+  canAttach: () => ipcRenderer.invoke('can-attach'),
   hide: () => ipcRenderer.send('hide'),
   quit: () => ipcRenderer.send('quit'),
   onApply: (cb) => {

@@ -50,10 +50,15 @@ jobs:
       - name: Check the build output
         shell: pwsh
         run: |
-          $exe = @(Get-ChildItem dist -Filter 'Screen-Dimmer-*-win-*.exe')
+          $exe = @(Get-ChildItem dist -Filter 'Screen-Dimmer-*-win*.exe')
           if ($exe.Count -lt 1) { throw 'No installer in dist/' }
           if (-not (Test-Path 'dist/win-unpacked/Screen Dimmer.exe')) { throw 'No unpacked app' }
           $exe | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
+          # auto-update feed: latest.yml names the installer electron-updater downloads
+          if (-not (Test-Path dist/latest.yml)) { throw 'No dist/latest.yml (is build.publish set?)' }
+          Get-Content dist/latest.yml
+          $feed = (Select-String -Path dist/latest.yml -Pattern '^path:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
+          if (-not (Test-Path "dist/$feed")) { throw "latest.yml points to a missing file: $feed" }
 
       - name: Upload to the release
         if: ${{ inputs.publish }}
@@ -67,7 +72,11 @@ jobs:
             gh release create $tag --draft --title "Screen Dimmer $($tag.Substring(1))" --generate-notes
             if ($LASTEXITCODE -ne 0) { throw 'Could not create the draft release' }
           }
-          $assets = @(Get-ChildItem dist -Filter 'Screen-Dimmer-*-win-*.exe' | ForEach-Object FullName)
+          # installers (combined + per-arch), their blockmaps and the update feed
+          $assets = @(Get-ChildItem dist -File | Where-Object {
+            $_.Name -like 'Screen-Dimmer-*-win*.exe' -or $_.Name -like 'Screen-Dimmer-*-win*.exe.blockmap' -or $_.Name -eq 'latest.yml'
+          } | ForEach-Object FullName)
+          $assets
           gh release upload $tag @assets --clobber
           if ($LASTEXITCODE -ne 0) { throw 'Could not upload the installer' }
 
@@ -75,4 +84,6 @@ jobs:
         if: ${{ !inputs.publish }}
         with:
           name: windows-installer
-          path: dist/Screen-Dimmer-*-win-*.exe
+          path: |
+            dist/Screen-Dimmer-*-win*.exe
+            dist/latest.yml
