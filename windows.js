@@ -8,6 +8,10 @@
 //                          [{ id, pid, owner, title, bounds: {x, y, width, height} }]
 //                          bounds are in Electron screen coordinates (DIP)
 //   windowAt(point)      - frontmost window of list() containing the point
+//   move(win, x, y)      - move the window's top-left corner to x, y (DIP);
+//                          'ok' | 'denied' (no Accessibility permission on
+//                          macOS) | 'failed'
+//   requestAccess()      - macOS: show the system Accessibility prompt
 //   track(id)            - { gone: true }              the window was closed
 //                          { visible: false }          minimized / other Space
 //                          { visible: true, bounds, front }
@@ -19,7 +23,14 @@ const OWN_PID = process.pid;
 const MIN_SIZE = 40;
 
 function unsupported() {
-  return { available: false, list: () => [], windowAt: () => null, track: () => ({ gone: true }) };
+  return {
+    available: false,
+    list: () => [],
+    windowAt: () => null,
+    track: () => ({ gone: true }),
+    move: () => 'failed',
+    requestAccess: () => {},
+  };
 }
 
 function contains(b, p) {
@@ -46,6 +57,7 @@ function macImpl() {
   const CFStringGetCString = cf.func('bool CFStringGetCString(void *str, _Out_ uint8_t *buf, long size, uint32_t enc)');
   const CFStringCreateWithCString = cf.func('void *CFStringCreateWithCString(void *alloc, const char *s, uint32_t enc)');
   const CFRelease = cf.func('void CFRelease(void *obj)');
+  const CFRetain = cf.func('void *CFRetain(void *obj)');
 
   const UTF8 = 0x08000100;
   const kCFNumberSInt64Type = 4;
@@ -158,7 +170,88 @@ function macImpl() {
     return { visible: true, bounds: wins[idx].bounds, front: wins[0].pid === wins[idx].pid };
   }
 
-  return { available: true, list, track };
+  // ---- moving: Accessibility API (needs the Accessibility permission) ----
+
+  const ax = koffi.load('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices');
+  const CGPoint = koffi.struct('CGPoint', { x: 'double', y: 'double' });
+  const AXIsProcessTrustedWithOptions = ax.func('bool AXIsProcessTrustedWithOptions(void *options)');
+  const AXUIElementCreateApplication = ax.func('void *AXUIElementCreateApplication(int pid)');
+  const AXUIElementCopyAttributeValue = ax.func('int AXUIElementCopyAttributeValue(void *el, void *attr, _Out_ void **value)');
+  const AXUIElementSetAttributeValue = ax.func('int AXUIElementSetAttributeValue(void *el, void *attr, void *value)');
+  const AXUIElementSetMessagingTimeout = ax.func('int AXUIElementSetMessagingTimeout(void *el, float seconds)');
+  const AXValueCreate = ax.func('void *AXValueCreate(int type, const CGPoint *value)');
+  // private but stable (used by every window manager): AX element -> CGWindowID
+  const AXUIElementGetWindow = ax.func('int _AXUIElementGetWindow(void *el, _Out_ uint32_t *id)');
+  const CFDictionaryCreate = cf.func('void *CFDictionaryCreate(void *alloc, void **keys, void **values, long n, void *keyCb, void *valueCb)');
+
+  const kAXValueCGPointType = 1;
+  const AX_WINDOWS = key('AXWindows');
+  const AX_POSITION = key('AXPosition');
+
+  let axCache = { id: null, el: null }; // AX element of the last moved window
+
+  function axWindow(win) {
+    if (axCache.id === win.id && axCache.el) return axCache.el;
+    if (axCache.el) CFRelease(axCache.el);
+    axCache = { id: null, el: null };
+    const app = AXUIElementCreateApplication(win.pid);
+    if (!app) return null;
+    try {
+      AXUIElementSetMessagingTimeout(app, 0.25); // a hung app must not freeze the drag
+      const out = [null];
+      if (AXUIElementCopyAttributeValue(app, AX_WINDOWS, out) !== 0 || !out[0]) return null;
+      const arr = out[0];
+      try {
+        const n = CFArrayGetCount(arr);
+        for (let i = 0; i < n; i++) {
+          const el = CFArrayGetValueAtIndex(arr, i);
+          const id = [0];
+          if (AXUIElementGetWindow(el, id) === 0 && id[0] === win.id) {
+            axCache = { id: win.id, el: CFRetain(el) };
+            return axCache.el;
+          }
+        }
+        return null;
+      } finally {
+        CFRelease(arr);
+      }
+    } finally {
+      CFRelease(app);
+    }
+  }
+
+  function move(win, x, y) {
+    if (!AXIsProcessTrustedWithOptions(null)) return 'denied';
+    const el = axWindow(win);
+    if (!el) return 'failed';
+    const v = AXValueCreate(kAXValueCGPointType, { x, y });
+    try {
+      if (AXUIElementSetAttributeValue(el, AX_POSITION, v) === 0) return 'ok';
+    } finally {
+      CFRelease(v);
+    }
+    // stale element (the window was recreated): look it up again next time
+    CFRelease(axCache.el);
+    axCache = { id: null, el: null };
+    return 'failed';
+  }
+
+  function requestAccess() {
+    // AXIsProcessTrustedWithOptions({AXTrustedCheckOptionPrompt: true})
+    // shows the system prompt and adds the app to the Accessibility list
+    const keyCb = cf.symbol('kCFTypeDictionaryKeyCallBacks', 'void *');
+    const valCb = cf.symbol('kCFTypeDictionaryValueCallBacks', 'void *');
+    const promptKey = koffi.decode(ax.symbol('kAXTrustedCheckOptionPrompt', 'void *'), 'void *');
+    const yes = koffi.decode(cf.symbol('kCFBooleanTrue', 'void *'), 'void *');
+    const dict = CFDictionaryCreate(null, [promptKey], [yes], 1, keyCb, valCb);
+    try {
+      return AXIsProcessTrustedWithOptions(dict);
+    } finally {
+      CFRelease(dict);
+    }
+  }
+
+  return { available: true, list, track, move, requestAccess };
 }
 
 // -------------------------------------------------------------- Windows ----
@@ -187,6 +280,10 @@ function winImpl() {
   const OpenProcess = kernel32.func('intptr_t __stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)');
   const QueryFullProcessImageNameW = kernel32.func('bool __stdcall QueryFullProcessImageNameW(intptr_t proc, uint32_t flags, _Out_ uint16_t *buf, _Inout_ uint32_t *size)');
   const CloseHandle = kernel32.func('bool __stdcall CloseHandle(intptr_t h)');
+  const SetWindowPos = user32.func('bool __stdcall SetWindowPos(intptr_t hwnd, intptr_t after, int x, int y, int cx, int cy, uint32_t flags)');
+  const SWP_NOSIZE = 0x1;
+  const SWP_NOZORDER = 0x4;
+  const SWP_NOACTIVATE = 0x10;
 
   const GWL_EXSTYLE = -20;
   const WS_EX_TOOLWINDOW = 0x80;
@@ -285,7 +382,21 @@ function winImpl() {
     return { visible: true, bounds: b, front };
   }
 
-  return { available: true, list, track };
+  function move(win, x, y) {
+    const h = win.id;
+    const wr = {};
+    const fr = {};
+    if (!GetWindowRect(h, wr)) return 'failed';
+    if (DwmGetWindowAttributeRect(h, DWMWA_EXTENDED_FRAME_BOUNDS, fr, 16) !== 0) Object.assign(fr, wr);
+    // x, y is where the visible frame goes; SetWindowPos places the full
+    // window rect, which has invisible resize borders around the frame
+    const p = require('electron').screen.dipToScreenPoint({ x, y });
+    const ok = SetWindowPos(h, 0, Math.round(p.x) + (wr.left - fr.left), Math.round(p.y) + (wr.top - fr.top), 0, 0,
+      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return ok ? 'ok' : 'failed'; // fails for windows of elevated (admin) apps
+  }
+
+  return { available: true, list, track, move, requestAccess: () => true };
 }
 
 // ----------------------------------------------------------------------------

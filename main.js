@@ -6,6 +6,7 @@ const {
   ipcMain,
   screen,
   nativeImage,
+  Notification,
   globalShortcut,
 } = require('electron');
 const path = require('path');
@@ -44,6 +45,10 @@ if (!gotLock) {
   let target = null;
   let trackTimer = null;
   let userHidden = false; // hidden by the user (vs auto-hidden while attached)
+  // while the bar drags the attached window, the window list lags behind the
+  // positions we set: ignore its bounds until the drag settles
+  let movingTargetUntil = 0;
+  let askedForAccess = false;
 
   const defaultState = () => ({ opacity: 0.6, passthrough: false, full: false });
 
@@ -255,7 +260,7 @@ if (!gotLock) {
     target.visible = !!r.visible;
     if (r.visible) {
       if (r.front !== null && r.front !== undefined) target.front = r.front;
-      if (!sameBounds(r.bounds, target.bounds)) {
+      if (Date.now() >= movingTargetUntil && !sameBounds(r.bounds, target.bounds)) {
         target.bounds = r.bounds;
         if (shouldShow()) layout();
       }
@@ -582,14 +587,53 @@ if (!gotLock) {
   // ---------- ipc ----------
 
   ipcMain.handle('get-state', () => state);
-  ipcMain.handle('get-rect', () => master);
+  ipcMain.handle('get-rect', () => {
+    if (!target) return master;
+    const b = target.bounds;
+    return { x: b.x, y: b.y, w: b.width, h: b.height };
+  });
 
   ipcMain.on('update', (_e, patch) => updateState(patch));
 
   // drag of the bar, driven by the renderer (no native app-region drag:
   // that moves only the bar and the rest catches up a frame later)
+  // drag / nudge of the attached window: move it, the overlay follows at once
+  function moveTarget(x, y) {
+    x = Math.round(x);
+    y = Math.round(y);
+    if (x === target.bounds.x && y === target.bounds.y) return;
+    let r;
+    try {
+      r = wm.move(target, x, y);
+    } catch (err) {
+      console.error('Moving the window failed:', err);
+      r = 'failed';
+    }
+    if (r === 'denied') {
+      if (!askedForAccess) {
+        askedForAccess = true;
+        wm.requestAccess();
+        if (Notification.isSupported())
+          new Notification({
+            title: 'Screen Dimmer',
+            body: 'To drag the attached window, allow Screen Dimmer in System Settings → Privacy & Security → Accessibility.',
+          }).show();
+      }
+      return;
+    }
+    if (r !== 'ok') return;
+    movingTargetUntil = Date.now() + 400;
+    target.bounds = { ...target.bounds, x, y };
+    layout();
+  }
+
   ipcMain.on('move-to', (_e, x, y) => {
-    if (!master || state.full || target || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (target) {
+      moveTarget(x, y);
+      return;
+    }
+    if (!master || state.full) return;
     const next = { x: Math.round(x), y: Math.round(y), width: master.w, height: master.h };
     if (next.x === master.x && next.y === master.y) return;
     if (!sanitizeBounds(next)) return;
@@ -605,7 +649,11 @@ if (!gotLock) {
   ipcMain.on('drag-end', () => { if (master) layout(); });
 
   ipcMain.on('nudge', (_e, dx, dy) => {
-    if (!master || state.full || target) return;
+    if (target) {
+      if (Number.isFinite(dx) && Number.isFinite(dy)) moveTarget(target.bounds.x + dx, target.bounds.y + dy);
+      return;
+    }
+    if (!master || state.full) return;
     const next = { x: master.x + Math.round(dx), y: master.y + Math.round(dy), width: master.w, height: master.h };
     if (!sanitizeBounds(next)) return; // don't push it off every screen
     master.x = next.x;

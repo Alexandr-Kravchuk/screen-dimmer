@@ -71,7 +71,10 @@ npm run icon           # regenerate build/icon.png and assets/trayColor*.png
   window"). The overlay then dims exactly that window, follows it when it
   moves or resizes, and hides while the window's app is in the background,
   minimized or on another Space. The bar sits just above the window (below it,
-  or inside at the top when there is no room). Click `📌` again, choose
+  or inside at the top when there is no room); dragging the bar (or the arrow
+  keys) moves the attached window itself. On macOS that needs the
+  Accessibility permission — the first drag asks for it (System Settings →
+  Privacy & Security → Accessibility → Screen Dimmer). Click `📌` again, choose
   "Detach from window" in the tray menu or turn on full screen to return to the
   normal rectangle; closing the window detaches it too. The attachment is not
   kept after a restart. On macOS the window list shows app names only, plus
@@ -137,6 +140,10 @@ some clicks fall through to the window underneath).
   `DwmGetWindowAttribute` on Windows. While attached, `main.js` polls the
   window ~30 times a second (4 while it is hidden). "Active" means the
   window's app is the frontmost app, so its own dialogs don't hide the overlay.
+  Dragging the attached window sets its position through the Accessibility
+  API on macOS (`AXPosition`, element found via `_AXUIElementGetWindow`) and
+  `SetWindowPos` on Windows; the overlay moves at once and ignores the lagging
+  window list for 400 ms after each step.
   The universal macOS build needs `mac.x64ArchFiles` for koffi's per-arch
   `.node` files; the other platforms' binaries are excluded from the package.
 - Multi-monitor: the size is clamped to the display's work area; saved bounds

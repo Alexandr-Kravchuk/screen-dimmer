@@ -75,7 +75,8 @@ bar.addEventListener('dblclick', (e) => {
 });
 
 bar.addEventListener('pointerdown', async (e) => {
-  if (e.button !== 0 || state.full || state.attached || e.target.closest('.no-drag')) return;
+  // attached: dragging the bar drags the attached window (main.js moves it)
+  if (e.button !== 0 || state.full || e.target.closest('.no-drag')) return;
   e.preventDefault();
   bar.setPointerCapture(e.pointerId);
   bar.classList.add('dragging');

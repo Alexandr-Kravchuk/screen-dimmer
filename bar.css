@@ -26,7 +26,7 @@ html, body {
 }
 
 #bar.dragging { cursor: grabbing; }
-#bar.full, #bar.attached { cursor: default; }
+#bar.full { cursor: default; }
 
 /* pass-through on: bar ignores the mouse, show it */
 #bar.passthrough { opacity: 0.45; }
