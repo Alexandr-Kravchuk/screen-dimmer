@@ -79,9 +79,12 @@ spctl -a -vvv -t execute "$APP_PATH"
 DMG="$(find dist -maxdepth 1 -name '*.dmg' | head -1)"
 [[ -n "$DMG" ]] || die "No DMG in dist/."
 log "Notarizing $DMG"
-xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" \
-  --issuer "$APPLE_API_ISSUER" --wait | tee /dev/stderr | grep -q 'status: Accepted' \
-  || die "DMG notarization was not accepted."
+# (capture first: `| grep -q` would close the pipe early and, with pipefail,
+# fail the step even when the submission was accepted)
+NOTARY_OUT="$(xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" \
+  --issuer "$APPLE_API_ISSUER" --wait 2>&1)" || true
+printf '%s\n' "$NOTARY_OUT" >&2
+grep -q 'status: Accepted' <<<"$NOTARY_OUT" || die "DMG notarization was not accepted."
 xcrun stapler staple "$DMG"
 spctl -a -vv -t open --context context:primary-signature "$DMG"
 
